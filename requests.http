@@ -1,0 +1,76 @@
+# Click-through requests (VS Code "REST Client" / JetBrains HTTP client).
+# 1) npm run seed   2) paste the loc_1 token below (or: npm run token -- loc_1)
+@base = http://localhost:3000
+@token = PASTE_TOKEN_HERE
+@conversationId = PASTE_CONVERSATION_ID
+
+### Inbound SMS (send twice: the second response says duplicate: true)
+POST {{base}}/webhooks/inbound
+Content-Type: application/json
+
+{
+  "providerMessageId": "SM_abc123",
+  "locationId": "loc_1",
+  "channel": "sms",
+  "from": "+91 98765 43210",
+  "to": "+91 80000 00000",
+  "body": "Is the offer still valid?",
+  "sentAt": "2026-10-28T10:15:00Z"
+}
+
+### Same person on WhatsApp: lands in the same conversation
+POST {{base}}/webhooks/inbound
+Content-Type: application/json
+
+{
+  "providerMessageId": "WA_in_1",
+  "locationId": "loc_1",
+  "channel": "whatsapp",
+  "from": "whatsapp:+919876543210",
+  "to": "+91 80000 00000",
+  "body": "Also, do you deliver?",
+  "sentAt": "2026-10-28T10:16:00Z"
+}
+
+### Inbox (filters: status=open|closed, assignedTo=agent_1; paginate with cursor=<nextCursor>)
+GET {{base}}/locations/loc_1/conversations?limit=10
+Authorization: Bearer {{token}}
+
+### Thread: latest page in chronological order (older: before=<nextCursor>, newer: after=<cursor>)
+GET {{base}}/conversations/{{conversationId}}/messages?limit=20
+Authorization: Bearer {{token}}
+
+### Send a reply (202 queued -> worker sends; ~20% mock failures are retried)
+POST {{base}}/conversations/{{conversationId}}/messages
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "channel": "whatsapp", "body": "Yes, valid till Friday!" }
+
+### Delivery status callback (use a providerMessageId from the thread)
+POST {{base}}/webhooks/status
+Content-Type: application/json
+
+{ "providerMessageId": "WA_xyz", "status": "delivered", "timestamp": "2026-10-28T10:16:00Z" }
+
+### Mark as read
+POST {{base}}/conversations/{{conversationId}}/read
+Authorization: Bearer {{token}}
+
+### Assign / close (assignedTo: null unassigns)
+PATCH {{base}}/conversations/{{conversationId}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "assignedTo": "agent_1", "status": "closed" }
+
+### Link an email to a contact (its emails then join the same conversation)
+PATCH {{base}}/contacts/PASTE_CONTACT_ID
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "email": "rahul@example.com", "name": "Rahul" }
+
+### Search (bonus)
+GET {{base}}/locations/loc_1/messages/search?q=offer
+Authorization: Bearer {{token}}

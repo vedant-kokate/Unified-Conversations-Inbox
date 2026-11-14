@@ -1,0 +1,47 @@
+{
+  "name": "unified-conversations-inbox",
+  "version": "1.0.0",
+  "description": "Unified Conversations Inbox backend",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=.env src/server.ts",
+    "build": "tsc",
+    "start": "node --env-file-if-exists=.env dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "migrate": "tsx --env-file-if-exists=.env scripts/migrate.ts",
+    "seed": "tsx --env-file-if-exists=.env scripts/seed.ts",
+    "token": "tsx --env-file-if-exists=.env scripts/token.ts",
+    "test": "vitest run"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vedant-kokate/Unified-Conversations-Inbox.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vedant-kokate/Unified-Conversations-Inbox/issues"
+  },
+  "homepage": "https://github.com/vedant-kokate/Unified-Conversations-Inbox#readme",
+  "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
+    "bullmq": "^6.7.6",
+    "fastify": "^5.12.8",
+    "ioredis": "^6.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "libphonenumber-js": "^1.13.16",
+    "postgres": "^4.1.1",
+    "socket.io": "^4.8.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^26.6.6",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  },
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.9"
+  }
+}
