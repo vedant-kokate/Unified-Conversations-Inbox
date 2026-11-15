@@ -24,7 +24,7 @@ npm run token -- loc_1 agent_1  # mint an agent JWT
 npm run typecheck
 ```
 
-Configuration is via env vars (see `.env.example`): `PROVIDER_FAILURE_RATE` (default `0.2`), `SEND_ATTEMPTS` (`3`), `SEND_BACKOFF_MS` (`1000`, exponential), `DEFAULT_COUNTRY` for phone parsing (`IN`), `JWT_SECRET`.
+Configuration is via env vars (see `.env.example`): `PROVIDER_FAILURE_RATE` (default `0.2`), `SEND_ATTEMPTS` (`3`), `SEND_BACKOFF_MS` (`1000`, exponential), `DEFAULT_COUNTRY` for phone parsing (`IN`), `JWT_SECRET`, `SEND_CONCURRENCY` (`10`), `DB_POOL_MAX` (`10`). The simulation-only mock settings (`MOCK_CALLBACK_URL`, `MOCK_LATENCY_MS`) are in `sim.env`.
 
 `requests.http` has every endpoint ready to click through.
 
@@ -173,6 +173,58 @@ Webhook validation, contact matching, outbound address lookup and the worker all
 
 ---
 
+## Load simulation
+
+Proves the concurrency guarantees hold under sustained traffic on production-sized data, not just in unit tests.
+
+```bash
+npm run sim:backfill                                # recreate inbox_sim: 100k contacts, 2M messages (~40s)
+npm run sim:server                                  # build + start the server against inbox_sim (sim.env)
+npm run sim:run -- --rate 500 --duration 120        # fixed rate, in another terminal
+npm run sim:run -- --rate 500 --ramp                # x1.5 every 20s until p95 > 250ms or errors > 1%
+```
+
+`sim.env` points everything at a separate database (`inbox_sim`) and Redis db, so dev data and tests are untouched. It also switches the mock provider into push mode: after accepting a send it calls `/webhooks/status` itself with `sent → delivered → read` (or `→ failed`), each after a random delay, so callbacks arrive out of order, ~10% twice, and some before the provider's API response (100 ms simulated latency), i.e. before the id is saved. Which statuses a message gets is derived from its `providerMessageId` (`callbackPlan()`), so the simulator knows each message's correct final status.
+
+The simulator (`scripts/simulate.ts`) plays every outside party against the real server:
+
+- **Customers:** inbound webhooks on all channels; 10% re-delivered (half concurrently); 30% burst into 50 "hot" conversations to contend on unread counts; new phone numbers that send 5 messages at once (contact-creation race); 5% arrive late with an older `sentAt`.
+- **Agents:** replies, inbox paging with filters, threads, read, assign/close, and cross-location reads that must 404.
+- **Agent screens:** Socket.IO clients per location that check every event belongs to their location.
+
+It prints a live line every second (throughput, p50/p95/p99, errors, send-queue depth, buffered early callbacks, socket events/s). After the run it drains (in-flight requests, provider retries for unacknowledged webhooks, the send queue, delayed callbacks) and checks its own record of what it sent against the database. The report is saved to `sim-results/*.json`.
+
+**Results** (MacBook, 8 cores, one server process, Postgres in Docker, 2M messages / 1 GB):
+
+| Run | Requests | Throughput | p50 / p95 / p99 |
+|---|---|---|---|
+| Fixed 500 ops/s, 120s | 71,215 | 593 req/s | 3.2 / 9.2 / 47 ms |
+| Ramp step 750 ops/s, 20s | 17,637 | 881 req/s | 4.2 / 14.6 / 92 ms |
+| Ramp step 1,125 ops/s, 20s | 26,786 | 1,339 req/s | 5.7 / 21 / 46 ms |
+| Ramp step 1,688 ops/s, 20s | 39,466 | 1,973 req/s | 27 / 166 / 228 ms |
+| Ramp step 2,532 ops/s, 20s | 41,637 | 2,081 req/s (saturated) | 1,975 / 2,685 / 4,736 ms |
+
+(One "op" is one customer or agent action; a new customer's burst is 5 requests, so req/s > ops/s.)
+
+All checks passed in every run, including the saturated step:
+
+| Check (fixed run) | Result |
+|---|---|
+| Duplicates stored once | 47,137 unique + 4,695 duplicate deliveries → 47,137 rows |
+| Unread exact under contention | 50 hot conversations, 12,516 parallel inbound, 0 wrong |
+| New customers | 1,297 numbers × 5 simultaneous messages → 1 contact, 1 conversation, exact unread each |
+| Status never backwards | 5,993 outbound, all at their expected final status (3,295 read, 2,343 delivered, 355 failed) |
+| Retries | 1,140 needed a retry; 48 exhausted 3 attempts and were marked `failed` |
+| Early callbacks | 1,826 arrived before the id was saved, all applied, 0 left in the buffer |
+| Location isolation | 243,620 socket events and 1,197 cross-location probes, 0 leaks |
+| Server errors | 0 |
+
+Realtime: webhook → agent screen p50 3.3 ms, p95 9.9 ms. Quiet latency at full size: inbox page 1.3 ms, latest page of a 6,436-message thread 0.8 ms, search for a common word (matches 1 in 8 messages) 72 ms.
+
+**Where it breaks and why:** at ~2,000 req/s the server's single Node process sits at ~86% of one core while Postgres uses ~2.2 of 8 cores with most connections idle. The limit is one event loop doing HTTP, validation, ~8k socket events/s, the send worker and the mock's callbacks. The fix is horizontal: more API instances behind a load balancer and the worker in its own process, which the design already supports (stateless API, Redis adapter, BullMQ). Postgres is not the bottleneck at this size. (The simulator was near its own CPU limit too, so the ceiling is approximate.)
+
+---
+
 ## Assumptions
 
 | Topic | Assumption |
@@ -250,9 +302,9 @@ src/
   realtime.ts     Socket.IO + Redis adapter, location rooms, typing
   db.ts redis.ts config.ts errors.ts migrate.ts types.ts
   lib/            normalize.ts (phone/email), cursor.ts (keyset cursor)
-  providers/      mock.ts (fails ~20%)
+  providers/      mock.ts (fails ~20%; optional push-mode status callbacks for the simulation)
   modules/        inbound, status, outbound (+ worker), conversations, contacts, search
 migrations/       001_init.sql
-scripts/          migrate, seed, token
+scripts/          migrate, seed, token, backfill + simulate (load simulation)
 test/             one file per area, against real Postgres + Redis
 ```

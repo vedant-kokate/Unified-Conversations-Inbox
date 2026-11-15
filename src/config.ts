@@ -11,5 +11,11 @@ export const config = z
     PROVIDER_FAILURE_RATE: z.coerce.number().min(0).max(1).default(0.2),
     SEND_ATTEMPTS: z.coerce.number().int().min(1).default(3),
     SEND_BACKOFF_MS: z.coerce.number().int().min(0).default(1000),
+    SEND_CONCURRENCY: z.coerce.number().int().min(1).default(10),
+    DB_POOL_MAX: z.coerce.number().int().min(1).default(10),
+    // When set, the mock provider pushes status webhooks to this base URL (like Twilio would). Off in tests.
+    MOCK_CALLBACK_URL: z.url().optional(),
+    MOCK_LATENCY_MS: z.coerce.number().int().min(0).default(0), // simulated provider API response time (random 0..N)
+    MOCK_CALLBACK_MAX_DELAY_MS: z.coerce.number().int().min(0).default(3000),
   })
   .parse(process.env);

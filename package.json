@@ -10,7 +10,10 @@
     "migrate": "tsx --env-file-if-exists=.env scripts/migrate.ts",
     "seed": "tsx --env-file-if-exists=.env scripts/seed.ts",
     "token": "tsx --env-file-if-exists=.env scripts/token.ts",
-    "test": "vitest run"
+    "test": "vitest run",
+    "sim:backfill": "tsx --env-file=sim.env scripts/backfill.ts",
+    "sim:server": "tsc && node --env-file=sim.env dist/server.js",
+    "sim:run": "tsx --env-file=sim.env scripts/simulate.ts"
   },
   "repository": {
     "type": "git",

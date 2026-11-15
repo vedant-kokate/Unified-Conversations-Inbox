@@ -78,7 +78,7 @@ async function processSend(job: { data: { messageId: string }; attemptsMade: num
   }
 }
 
-export const startSendWorker = () => new Worker(QUEUE, processSend, { connection: createRedis(), concurrency: 10 });
+export const startSendWorker = () => new Worker(QUEUE, processSend, { connection: createRedis(), concurrency: config.SEND_CONCURRENCY });
 export const closeQueue = async () => {
   await queue?.close();
   queue = undefined;
