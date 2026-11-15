@@ -24,6 +24,7 @@
   },
   "homepage": "https://github.com/vedant-kokate/Unified-Conversations-Inbox#readme",
   "dependencies": {
+    "@fastify/under-pressure": "^9.2.1",
     "@socket.io/redis-adapter": "^8.3.0",
     "bullmq": "^6.7.6",
     "fastify": "^5.12.8",

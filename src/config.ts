@@ -12,6 +12,9 @@ export const config = z
     SEND_ATTEMPTS: z.coerce.number().int().min(1).default(3),
     SEND_BACKOFF_MS: z.coerce.number().int().min(0).default(1000),
     SEND_CONCURRENCY: z.coerce.number().int().min(1).default(10),
+    // Load shedding thresholds (0 = off): busy share of the last second, and event-loop lag.
+    MAX_EVENT_LOOP_UTILIZATION: z.coerce.number().min(0).max(1).default(0.9),
+    MAX_EVENT_LOOP_DELAY_MS: z.coerce.number().int().min(0).default(1000),
     DB_POOL_MAX: z.coerce.number().int().min(1).default(10),
     // When set, the mock provider pushes status webhooks to this base URL (like Twilio would). Off in tests.
     MOCK_CALLBACK_URL: z.url().optional(),

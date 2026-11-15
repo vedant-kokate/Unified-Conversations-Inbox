@@ -1,3 +1,4 @@
+import underPressure from '@fastify/under-pressure';
 import Fastify from 'fastify';
 import { ZodError } from 'zod';
 import { requireAgent } from './auth.js';
@@ -22,12 +23,22 @@ export function buildApp() {
     body === '' ? done(null, undefined) : parseJson(req, body as string, done),
   );
 
+  // Load shedding: when the process is saturated, answer 503 + Retry-After at once instead of letting requests
+  // queue for seconds. Providers retry webhooks later; agents' clients can retry. Utilization is the signal that
+  // works here: under overload requests wait in the OS socket queues while event-loop delay stays near 0.
+  app.register(underPressure, {
+    maxEventLoopUtilization: config.MAX_EVENT_LOOP_UTILIZATION,
+    eventLoopUtilizationMode: 'interval', // utilization over the last second, not since startup
+    maxEventLoopDelay: config.MAX_EVENT_LOOP_DELAY_MS, // a blocked loop (e.g. sync CPU work)
+  });
+
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply) => {
     if (err instanceof ZodError) {
       return reply.code(400).send({ error: 'Bad Request', message: 'Validation failed', issues: err.issues });
     }
     if (err.code === '23505') return reply.code(409).send({ error: 'Conflict: already exists' }); // unique violation
     const status = err.statusCode ?? 500;
+    if (status === 503) return reply.code(503).send({ error: 'Service Unavailable: overloaded, retry later' }); // load shed
     if (status >= 500) req.log.error(err);
     return reply.code(status).send({ error: status >= 500 ? 'Internal Server Error' : err.message });
   });

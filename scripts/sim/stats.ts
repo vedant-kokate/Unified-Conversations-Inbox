@@ -13,7 +13,7 @@ export class Stats {
   private ops = new Map<string, { lat: number[]; errors: number; codes: Record<string, number> }>();
   private windows = new Map<string, { lat: number[]; errors: number }>();
 
-  record(op: string, ms: number, ok: boolean, code: number) {
+  record(op: string, ms: number, ok: boolean, code: number | string) {
     let o = this.ops.get(op);
     if (!o) this.ops.set(op, (o = { lat: [], errors: 0, codes: {} }));
     o.lat.push(ms);

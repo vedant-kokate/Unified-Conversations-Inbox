@@ -17,7 +17,7 @@ import { Stats, summarize, type Summary } from './sim/stats.js';
 
 const { values: args } = parseArgs({
   options: {
-    url: { type: 'string', default: 'http://localhost:3000' },
+    url: { type: 'string', default: 'http://127.0.0.1:3000' }, // not localhost: see sim.env
     rate: { type: 'string', default: '500' },
     duration: { type: 'string', default: '120' },
     ramp: { type: 'boolean', default: false },
@@ -51,14 +51,18 @@ const hot = sample.filter((t) => t.phone).slice(0, Number(args.hot)); // contend
 const hotIds = new Set(hot.map((t) => t.id));
 const calm = sample.filter((t) => !hotIds.has(t.id));
 const tokens = new Map(locations.map((l) => [l, signToken({ agentId: 'sim_agent', locationId: l })]));
+// New customers get numbers above every existing +9179… number, so a "new" number is never an existing contact.
+const [{ maxPhone } = { maxPhone: null }] = await sql<{ maxPhone: string | null }[]>`SELECT max(phone) AS max_phone FROM contacts WHERE phone LIKE '+9179%'`;
+let nextPhone = maxPhone ? Number(maxPhone.slice(5)) + 1 : 0;
 
 // ---------- ground truth ----------
-interface InboundRec { body: object; key?: string; acked: boolean; t0: number }
+interface InboundRec { body: object; key?: string; acked: boolean; t0: number; retried?: boolean }
 const inbound = new Map<string, InboundRec>(); // providerMessageId -> record
 const expectedNewUnread = new Map<string, number>(); // conversation key -> unique inbound sent
 const newContacts = new Map<string, { locationId: string; phone: string }>();
 const outboundIds: string[] = [];
-const counters = { duplicatesSent: 0, duplicateResponses: 0, firstResponses: 0, probes: 0, probeLeaks: 0, skipped: 0 };
+const counters = { duplicatesSent: 0, duplicateResponses: 0, firstResponses: 0, probes: 0, probeLeaks: 0, skipped: 0, shed: 0 };
+const errorSamples: Record<string, string> = {}; // first message per connection-error code
 const wsDelivery: number[] = [];
 
 // ---------- HTTP ----------
@@ -71,10 +75,14 @@ async function call(op: string, method: string, path: string, opts: { token?: st
       body: opts.body && JSON.stringify(opts.body),
     });
     const json: any = await res.json().catch(() => null);
+    if (res.status === 503) counters.shed++; // load shed by the server (under-pressure)
     stats.record(op, performance.now() - t, res.status === (opts.expect ?? 200), res.status);
     return { status: res.status, json };
-  } catch {
-    stats.record(op, performance.now() - t, false, 0);
+  } catch (e) {
+    const err = e as Error & { cause?: { code?: string; message?: string } };
+    const code = err.cause?.code ?? err.name; // e.g. ECONNRESET, UND_ERR_SOCKET
+    errorSamples[code] ??= err.cause?.message ?? err.message;
+    stats.record(op, performance.now() - t, false, code);
     return { status: 0, json: null };
   }
 }
@@ -120,7 +128,7 @@ const ops: Record<keyof typeof MIX, () => void> = {
       sendInbound(t.locationId, t.phone, null, t.id);
     } else if (r < 0.33) { // a brand-new customer sends 5 messages at once (races contact + conversation creation)
       const locationId = rand(locations);
-      const phone = `+9179${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+      const phone = `+9179${String(nextPhone++).padStart(8, '0')}`;
       const key = `new:${locationId}:${phone}`;
       newContacts.set(key, { locationId, phone });
       for (let i = 0; i < 5; i++) sendInbound(locationId, phone, null, key);
@@ -161,7 +169,7 @@ const ops: Record<keyof typeof MIX, () => void> = {
     if (!other) return;
     counters.probes++;
     track(call('probe_other_location', 'GET', `/conversations/${t.id}/messages`, { token: tokens.get(other), expect: 404 })
-      .then(({ status }) => status !== 404 && counters.probeLeaks++));
+      .then(({ status }) => status >= 200 && status < 300 && counters.probeLeaks++)); // 404 = correct, 503 = shed; only data is a leak
   },
 };
 const opNames = Object.keys(MIX) as (keyof typeof MIX)[];
@@ -186,7 +194,7 @@ for (const loc of locations) {
       // Realtime latency: webhook sent -> agent screen sees the message (first socket only).
       if (event === 'message.created' && payload.direction === 'inbound' && !seenCreated.has(payload.providerMessageId)) {
         const rec = inbound.get(payload.providerMessageId);
-        if (rec) {
+        if (rec && !rec.retried) { // re-delivered ones would measure the retry delay, not realtime
           seenCreated.add(payload.providerMessageId);
           wsDelivery.push(performance.now() - rec.t0);
         }
@@ -214,7 +222,7 @@ console.log(args.ramp ? `ramp from ${args.rate}/s, x1.5 every ${args.step}s` : `
 let rate = Number(args.rate);
 const steps: { targetRate: number; achieved: number; summary: Summary; errorRate: number }[] = [];
 const start = performance.now();
-let last = start, budget = 0, stepStart = start, liveCount = 0, liveWs = 0, liveStatus = 0, stopReason = 'duration reached';
+let last = start, budget = 0, stepStart = start, liveWs = 0, liveStatus = 0, liveShed = 0, stopReason = 'duration reached';
 stats.take('live');
 stats.take('step');
 
@@ -223,8 +231,8 @@ const ticker = setInterval(async () => {
   const [b, n] = await Promise.all([backlog(), bufferedTotal()]);
   peakBacklog = Math.max(peakBacklog, b);
   const t = Math.round((performance.now() - start) / 1000);
-  console.log(`${String(t).padStart(4)}s | target ${rate} ops/s, ${w.count} req/s | p50${ms(w.p50)} p95${ms(w.p95)} p99${ms(w.p99)} | err ${w.errors} | inflight ${inflight.size} | send queue ${b} | early callbacks buffered ${n - bufferedAtStart} | ws ${ws.events - liveWs} ev/s (status ${ws.statusEvents - liveStatus}/s)`);
-  liveCount = w.count; liveWs = ws.events; liveStatus = ws.statusEvents;
+  console.log(`${String(t).padStart(4)}s | target ${rate} ops/s, ${w.count} req/s | p50${ms(w.p50)} p95${ms(w.p95)} p99${ms(w.p99)} | err ${w.errors} (shed ${counters.shed - liveShed}) | inflight ${inflight.size} | send queue ${b} | early callbacks buffered ${n - bufferedAtStart} | ws ${ws.events - liveWs} ev/s (status ${ws.statusEvents - liveStatus}/s)`);
+  liveWs = ws.events; liveStatus = ws.statusEvents; liveShed = counters.shed;
 }, 1000);
 
 while (true) {
@@ -263,7 +271,9 @@ for (let round = 0; round < 5; round++) { // a real provider retries webhooks we
   const unacked = [...inbound].filter(([, r]) => !r.acked).map(([pid]) => pid);
   if (!unacked.length) break;
   providerRetries += unacked.length;
-  await Promise.all(unacked.map(deliver));
+  await sleep(1000); // retry after a pause (503s carry Retry-After)
+  for (const pid of unacked) inbound.get(pid)!.retried = true;
+  for (let i = 0; i < unacked.length; i += 200) await Promise.all(unacked.slice(i, i + 200).map(deliver)); // batches, not a storm
 }
 const drainStart = Date.now();
 while ((await backlog()) > 0 && Date.now() - drainStart < 120_000) await sleep(500);
@@ -304,12 +314,18 @@ const freshWrong = [...newContacts].filter(([key, c]) => {
   return !row || row.contacts !== 1 || row.conversations !== 1 || row.unread !== expectedNewUnread.get(key);
 });
 check('New customers: 1 contact, 1 conversation, exact unread', freshWrong.length === 0,
-  `${newContacts.size} new numbers, each sending 5 messages at once; ${freshWrong.length} wrong`);
+  `${newContacts.size} new numbers, each sending 5 messages at once; ${freshWrong.length} wrong` +
+  freshWrong.slice(0, 3).map(([key, c]) => {
+    const row = fresh.find((r) => r.locationId === c.locationId && r.phone === c.phone);
+    return `\n          ${c.phone}@${c.locationId}: expected 1/1/unread ${expectedNewUnread.get(key)}, got ${row ? `${row.contacts} contacts/${row.conversations} conversations/unread ${row.unread}` : 'no contact'}`;
+  }).join(''));
 
 const statusWrong = outbound.filter((m) => m.status !== expectedStatus(m));
+const rank = (s: string) => ['queued', 'sent', 'delivered', 'read', 'failed'].indexOf(s);
+const ahead = statusWrong.filter((m) => rank(m.status) > rank(expectedStatus(m))).length; // impossible unless status logic is wrong
 const exhausted = outbound.filter((m) => !m.providerMessageId);
-check('Status never went backwards (final status = highest callback)', statusWrong.length === 0 && outbound.length === outboundIds.length,
-  `${outbound.length} outbound; ${statusWrong.length} not at their expected final status`);
+check('Final status correct (never backwards, no callback lost)', statusWrong.length === 0 && outbound.length === outboundIds.length,
+  `${outbound.length} outbound; ${statusWrong.length} wrong: ${ahead} ahead of their callbacks (status bug), ${statusWrong.length - ahead} behind (a callback never arrived: the provider gave up)`);
 check('Failed sends retried to the limit', exhausted.every((m) => m.status === 'failed' && m.attempts === config.SEND_ATTEMPTS),
   `${exhausted.length} exhausted all ${config.SEND_ATTEMPTS} attempts`);
 
@@ -320,8 +336,12 @@ check('Early callbacks all applied (buffer drained)', orphans === 0, `${buffered
 check('No data leaks between locations', ws.leaks === 0 && counters.probeLeaks === 0,
   `${ws.events} socket events, ${ws.leaks} to the wrong location; ${counters.probes} cross-location API probes, ${counters.probeLeaks} not 404`);
 const byOp = stats.byOp();
-const serverErrors = Object.values(byOp).reduce((n, o) => n + Object.entries(o.codes).filter(([c]) => c === '0' || c >= '500').reduce((m, [, k]) => m + k, 0), 0);
-check('No server errors', serverErrors === 0, `${serverErrors} responses were 5xx or connection errors`);
+const countCodes = (match: (c: string) => boolean) =>
+  Object.values(byOp).reduce((n, o) => n + Object.entries(o.codes).filter(([c]) => match(c)).reduce((m, [, k]) => m + k, 0), 0);
+const serverErrors = countCodes((c) => Number(c) >= 500 && c !== '503'); // 503 = deliberate load shedding
+const connectionErrors = countCodes((c) => Number.isNaN(Number(c)));
+check('No server errors (5xx other than 503 load shedding)', serverErrors === 0,
+  `${serverErrors} server errors; ${counters.shed} shed with 503 (inbound ones re-delivered by provider retries)`);
 
 // ---------- quiet latency at full data size ----------
 const [biggest] = await sql<{ conversationId: string; locationId: string; n: number }[]>`
@@ -354,7 +374,7 @@ const attempts = Object.groupBy(outbound, (m) => String(m.attempts));
 const count = (g: Partial<Record<string, unknown[]>>) => Object.fromEntries(Object.entries(g).map(([k, v]) => [k, v!.length]));
 const report = {
   runId, at: new Date().toISOString(), mode: args.ramp ? 'ramp' : 'fixed', stopReason,
-  traffic: { seconds: Math.round(trafficSecs), requests: total.count, avgRate: Math.round(total.count / trafficSecs), skippedAtInflightCap: counters.skipped, providerRetries },
+  traffic: { seconds: Math.round(trafficSecs), requests: total.count, avgRate: Math.round(total.count / trafficSecs), skippedAtInflightCap: counters.skipped, loadShed503: counters.shed, providerRetries, connectionErrors, connectionErrorReasons: errorSamples },
   latency: total, byOperation: byOp, rampSteps: steps,
   realtime: { sockets: sockets.length, events: ws.events, statusEvents: ws.statusEvents, webhookToScreen: summarize(wsDelivery, 0) },
   outbound: { total: outbound.length, finalStatus: count(finalStatuses), attempts: count(attempts), peakSendQueue: peakBacklog },
@@ -376,6 +396,7 @@ line(`\nrealtime  ${ws.events.toLocaleString()} events to ${sockets.length} sock
 line(`outbound  ${outbound.length} sent; final ${JSON.stringify(report.outbound.finalStatus)}; attempts ${JSON.stringify(report.outbound.attempts)}; peak queue ${peakBacklog}`);
 line(`\nquiet latency at full size (${size!.messages.toLocaleString()} messages, ${size!.dbSize}):`);
 for (const [name, s] of Object.entries(quiet)) line(`  ${name.padEnd(30)} p50 ${s.p50}ms  p95 ${s.p95}ms`);
+if (connectionErrors) line(`\nconnection errors: ${connectionErrors} (${Object.entries(errorSamples).map(([c, m]) => `${c}: ${m}`).join('; ')}). At overload the OS's pending-connection queue (macOS somaxconn=128) overflows before Node sees the request; inbound ones were re-delivered.`);
 line('\nchecks');
 for (const c of checks) line(`  ${c.pass ? 'PASS' : 'FAIL'}  ${c.name}\n        ${c.detail}`);
 

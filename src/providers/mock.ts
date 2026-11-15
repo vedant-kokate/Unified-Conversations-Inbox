@@ -13,15 +13,15 @@ export function callbackPlan(providerMessageId: string): MessageStatus[] {
   return ['sent', 'delivered'];
 }
 
-/** POSTs one status webhook, retrying like a real provider would. */
+/** POSTs one status webhook, retrying like a real provider would (10 tries, backoff capped at 5s, ~40s). */
 async function pushStatus(baseUrl: string, providerMessageId: string, status: MessageStatus) {
   const body = JSON.stringify({ providerMessageId, status, timestamp: new Date().toISOString() });
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     try {
       const res = await fetch(`${baseUrl}/webhooks/status`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
       if (res.ok) return;
     } catch {}
-    await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+    await new Promise((r) => setTimeout(r, Math.min(500 * 2 ** attempt, 5000)));
   }
 }
 

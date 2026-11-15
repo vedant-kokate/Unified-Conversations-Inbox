@@ -24,7 +24,7 @@ npm run token -- loc_1 agent_1  # mint an agent JWT
 npm run typecheck
 ```
 
-Configuration is via env vars (see `.env.example`): `PROVIDER_FAILURE_RATE` (default `0.2`), `SEND_ATTEMPTS` (`3`), `SEND_BACKOFF_MS` (`1000`, exponential), `DEFAULT_COUNTRY` for phone parsing (`IN`), `JWT_SECRET`, `SEND_CONCURRENCY` (`10`), `DB_POOL_MAX` (`10`). The simulation-only mock settings (`MOCK_CALLBACK_URL`, `MOCK_LATENCY_MS`) are in `sim.env`.
+Configuration is via env vars (see `.env.example`): `PROVIDER_FAILURE_RATE` (default `0.2`), `SEND_ATTEMPTS` (`3`), `SEND_BACKOFF_MS` (`1000`, exponential), `DEFAULT_COUNTRY` for phone parsing (`IN`), `JWT_SECRET`, `SEND_CONCURRENCY` (`10`), `DB_POOL_MAX` (`10`), load-shedding thresholds `MAX_EVENT_LOOP_UTILIZATION` (`0.9`) and `MAX_EVENT_LOOP_DELAY_MS` (`1000`). The simulation-only mock settings (`MOCK_CALLBACK_URL`, `MOCK_LATENCY_MS`) are in `sim.env`.
 
 `requests.http` has every endpoint ready to click through.
 
@@ -196,32 +196,38 @@ It prints a live line every second (throughput, p50/p95/p99, errors, send-queue 
 
 **Results** (MacBook, 8 cores, one server process, Postgres in Docker, 2M messages / 1 GB):
 
-| Run | Requests | Throughput | p50 / p95 / p99 |
-|---|---|---|---|
-| Fixed 500 ops/s, 120s | 71,215 | 593 req/s | 3.2 / 9.2 / 47 ms |
-| Ramp step 750 ops/s, 20s | 17,637 | 881 req/s | 4.2 / 14.6 / 92 ms |
-| Ramp step 1,125 ops/s, 20s | 26,786 | 1,339 req/s | 5.7 / 21 / 46 ms |
-| Ramp step 1,688 ops/s, 20s | 39,466 | 1,973 req/s | 27 / 166 / 228 ms |
-| Ramp step 2,532 ops/s, 20s | 41,637 | 2,081 req/s (saturated) | 1,975 / 2,685 / 4,736 ms |
+| Run | Requests | Throughput | p50 / p95 / p99 | Shed (503) |
+|---|---|---|---|---|
+| Fixed 500 ops/s, 120s | 71,066 | 592 req/s | 3.0 / 6.9 / 11 ms | 0 |
+| Ramp step 750 ops/s, 20s | 17,695 | 885 req/s | 3.6 / 8.6 / 15 ms | 0 |
+| Ramp step 1,125 ops/s, 20s | 26,542 | 1,327 req/s | 5.2 / 14 / 133 ms | 0 |
+| Ramp step 1,688 ops/s, 20s | 39,546 | 1,977 req/s | 7.8 / 76 / 144 ms | 34% |
+| Overload 2,500 ops/s, 20s | 75,844 | 3,791 req/s | 51 / 538 / 768 ms | 26,374 |
 
 (One "op" is one customer or agent action; a new customer's burst is 5 requests, so req/s > ops/s.)
 
-All checks passed in every run, including the saturated step:
+All checks passed in every run, including overload:
 
 | Check (fixed run) | Result |
 |---|---|
-| Duplicates stored once | 47,137 unique + 4,695 duplicate deliveries → 47,137 rows |
-| Unread exact under contention | 50 hot conversations, 12,516 parallel inbound, 0 wrong |
-| New customers | 1,297 numbers × 5 simultaneous messages → 1 contact, 1 conversation, exact unread each |
-| Status never backwards | 5,993 outbound, all at their expected final status (3,295 read, 2,343 delivered, 355 failed) |
-| Retries | 1,140 needed a retry; 48 exhausted 3 attempts and were marked `failed` |
-| Early callbacks | 1,826 arrived before the id was saved, all applied, 0 left in the buffer |
-| Location isolation | 243,620 socket events and 1,197 cross-location probes, 0 leaks |
+| Duplicates stored once | 46,790 unique + 4,731 duplicate deliveries → 46,790 rows |
+| Unread exact under contention | 50 hot conversations, 12,554 parallel inbound, 0 wrong |
+| New customers | 1,250 numbers × 5 simultaneous messages → 1 contact, 1 conversation, exact unread each |
+| Final status correct | 6,109 outbound, all at their expected final status (3,334 read, 2,424 delivered, 351 failed) |
+| Retries | 1,239 needed a retry; 44 exhausted 3 attempts and were marked `failed` |
+| Early callbacks | 1,900 arrived before the id was saved, all applied, 0 left in the buffer |
+| Location isolation | 243,086 socket events and 1,247 cross-location probes, 0 leaks |
 | Server errors | 0 |
 
-Realtime: webhook → agent screen p50 3.3 ms, p95 9.9 ms. Quiet latency at full size: inbox page 1.3 ms, latest page of a 6,436-message thread 0.8 ms, search for a common word (matches 1 in 8 messages) 72 ms.
+Realtime: webhook → agent screen p50 3.1 ms, p95 7.4 ms. Quiet latency at full size: inbox page 1.3 ms, latest page of a 6,332-message thread 0.8 ms, search for a common word (matches 1 in 8 messages) 50–70 ms.
 
-**Where it breaks and why:** at ~2,000 req/s the server's single Node process sits at ~86% of one core while Postgres uses ~2.2 of 8 cores with most connections idle. The limit is one event loop doing HTTP, validation, ~8k socket events/s, the send worker and the mock's callbacks. The fix is horizontal: more API instances behind a load balancer and the worker in its own process, which the design already supports (stateless API, Redis adapter, BullMQ). Postgres is not the bottleneck at this size. (The simulator was near its own CPU limit too, so the ceiling is approximate.)
+**What the simulation found (and what changed because of it):**
+
+1. **No load shedding.** Past ~2,000 req/s the server accepted everything and every request waited ~2 s (p99 3.9 s). Now `@fastify/under-pressure` answers `503` + `Retry-After` when the process is saturated: under 2,500 ops/s p95 dropped from 2.2 s to 0.54 s, and the shed webhooks were re-delivered by the provider and stored exactly once. The signal is **event-loop utilization** (busy share of the last second, threshold 0.9), not event-loop delay: under overload requests queue in the OS socket backlog and delay stays ~1 ms, so a delay threshold never fired. Utilization measured ~0.35 at 500 ops/s, ~0.63 at 1,000, ~0.9 at saturation. Shedding oscillates second to second (shedding makes the process idle again), which is acceptable for a simple guard.
+2. **Postgres checkpoint stall.** With Postgres defaults (128 MB buffers, 1 GB WAL) sustained writes forced a checkpoint every ~10 s; one took 91 s on Docker's disk and stalled every query for ~40 s. `docker-compose.yml` now sets `shared_buffers=512MB`, `max_wal_size=4GB`, `checkpoint_timeout=15min`; the stall is gone.
+3. **Simulator bugs, not app bugs**, each traced to the row: a "status not final" was a `read` callback the mock gave up on after 15 s of 503s (mock now retries ~40 s, and the check reports *ahead* vs *behind*); a "wrong unread" was a random "new" phone number that already existed from an earlier run (the app was right; numbers are now sequential); `ECONNREFUSED` errors came from `localhost` resolving to IPv6 first (the sim now uses `127.0.0.1`).
+
+**Where the ceiling is and why:** ~2,000 req/s for one Node process. At that point the server process sits near 100% of one core, while Postgres uses ~2 of 8 cores with most connections idle. Beyond it, connections also overflow the OS accept queue (macOS `somaxconn` = 128) before Node sees them. The fix is horizontal: more API instances behind a load balancer and the worker in its own process, which the design supports (stateless API, Redis adapter, BullMQ). The simulator itself was near its own CPU limit too, so the ceiling is approximate.
 
 ---
 
